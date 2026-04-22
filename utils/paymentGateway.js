@@ -13,6 +13,13 @@ const ensureEnv = (name) => {
 
 export const getPaymentProvider = () => (process.env.PAYMENT_PROVIDER || "razorpay").toLowerCase();
 
+const signaturesMatch = (actual, expected) => {
+  const actualBuffer = Buffer.from(String(actual || ""), "utf8");
+  const expectedBuffer = Buffer.from(String(expected || ""), "utf8");
+  if (actualBuffer.length !== expectedBuffer.length) return false;
+  return crypto.timingSafeEqual(actualBuffer, expectedBuffer);
+};
+
 const getRazorpayClient = () => {
   if (!razorpayClient) {
     ensureEnv("RAZORPAY_KEY_ID");
@@ -31,6 +38,32 @@ const getStripeClient = () => {
     stripeClient = new Stripe(process.env.STRIPE_SECRET_KEY);
   }
   return stripeClient;
+};
+
+export const verifyRazorpayPaymentSignature = ({ orderId, paymentId, signature }) => {
+  ensureEnv("RAZORPAY_KEY_SECRET");
+  if (!orderId || !paymentId || !signature) {
+    throw new Error("Missing Razorpay signature parameters");
+  }
+
+  const expected = crypto
+    .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
+    .update(`${orderId}|${paymentId}`)
+    .digest("hex");
+
+  if (!signaturesMatch(signature, expected)) {
+    throw new Error("Invalid Razorpay payment signature");
+  }
+
+  return true;
+};
+
+export const fetchRazorpayPayment = async (paymentId) => {
+  if (!paymentId) {
+    throw new Error("Razorpay payment id is required");
+  }
+  const razorpay = getRazorpayClient();
+  return razorpay.payments.fetch(paymentId);
 };
 
 export const createGatewayOrder = async ({ amount, feeId, student, receiptRef }) => {
@@ -115,13 +148,16 @@ export const parseAndVerifyWebhook = ({ headers, rawBody, body }) => {
     if (!signature) {
       throw new Error("Missing Razorpay webhook signature");
     }
+    if (!rawBody) {
+      throw new Error("Missing raw webhook payload");
+    }
 
     const expectedSignature = crypto
       .createHmac("sha256", process.env.RAZORPAY_WEBHOOK_SECRET)
       .update(rawBody)
       .digest("hex");
 
-    if (signature !== expectedSignature) {
+    if (!signaturesMatch(signature, expectedSignature)) {
       throw new Error("Invalid Razorpay webhook signature");
     }
 
@@ -141,6 +177,7 @@ export const parseAndVerifyWebhook = ({ headers, rawBody, body }) => {
       amount: Number(payment.amount || 0) / 100,
       currency: payment.currency || "INR",
       signature,
+      failureReason: payment.error_description || payment.error_reason || "",
     };
   }
 

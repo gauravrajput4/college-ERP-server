@@ -9,6 +9,8 @@ import {
   getReceiptPdf,
   getResults,
   getTimetable,
+  updatePayNowOrderStatus,
+  verifyPayNowOrder,
 } from "../controllers/student.controller.js";
 import { requireRole, verifyToken } from "../middleware/auth.middleware.js";
 
@@ -20,6 +22,8 @@ router.get("/attendance", getAttendance);
 router.get("/results", getResults);
 router.get("/fees", getFees);
 router.post("/fees/pay-now", createPayNowOrder);
+router.post("/fees/pay-now/verify", verifyPayNowOrder);
+router.post("/fees/pay-now/status", updatePayNowOrderStatus);
 router.get("/fees/receipt/:receiptNo", getReceiptPdf);
 router.get("/materials", getMaterials);
 router.get("/exams", getExams);

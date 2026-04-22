@@ -1,3 +1,4 @@
+import mongoose from "mongoose";
 import Student from "../models/Student.js";
 import Attendance from "../models/Attendance.js";
 import Result from "../models/Result.js";
@@ -6,8 +7,19 @@ import StudyMaterial from "../models/StudyMaterial.js";
 import ExamSchedule from "../models/ExamSchedule.js";
 import Notice from "../models/Notice.js";
 import Timetable from "../models/Timetable.js";
-import { createGatewayOrder, getPaymentProvider } from "../utils/paymentGateway.js";
+import {
+  createGatewayOrder,
+  fetchRazorpayPayment,
+  getPaymentProvider,
+  verifyRazorpayPaymentSignature,
+} from "../utils/paymentGateway.js";
 import { generateFeeReceiptPdf } from "../utils/generatePDF.js";
+import {
+  finalizeCapturedPayment,
+  loadFeeForOrder,
+  sendReceiptForPayment,
+  updatePaymentOrderStatus,
+} from "../services/onlinePayment.service.js";
 
 const asyncHandler = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 
@@ -228,6 +240,238 @@ export const createPayNowOrder = asyncHandler(async (req, res) => {
       requestedAmount,
     },
     message: "Payment order created successfully",
+  });
+});
+
+export const verifyPayNowOrder = asyncHandler(async (req, res) => {
+  const provider = getPaymentProvider();
+  if (provider !== "razorpay") {
+    return res.status(400).json({
+      success: false,
+      data: null,
+      message: "Frontend signature verification is only supported for Razorpay",
+    });
+  }
+
+  const { orderId, paymentId, signature } = req.body;
+  if (!orderId || !paymentId || !signature) {
+    return res.status(400).json({
+      success: false,
+      data: null,
+      message: "orderId, paymentId and signature are required",
+    });
+  }
+
+  const student = await getStudentByUserId(req.user.id);
+  if (!student) {
+    return res.status(404).json({ success: false, message: "Student profile not found", data: null });
+  }
+
+  verifyRazorpayPaymentSignature({ orderId, paymentId, signature });
+
+  const gatewayPayment = await fetchRazorpayPayment(paymentId);
+  if (gatewayPayment.order_id !== orderId) {
+    return res.status(400).json({
+      success: false,
+      data: null,
+      message: "Payment does not match the requested order",
+    });
+  }
+
+  const fee = await loadFeeForOrder({
+    provider: "Razorpay",
+    orderId,
+    studentId: student._id,
+    populateStudent: true,
+  });
+  if (!fee) {
+    return res.status(404).json({
+      success: false,
+      data: null,
+      message: "No fee record found for this payment order",
+    });
+  }
+
+  const normalizedStatus = String(gatewayPayment.status || "").toLowerCase();
+  const amount = Number(gatewayPayment.amount || 0) / 100;
+  const currency = String(gatewayPayment.currency || "INR").toUpperCase();
+
+  if (normalizedStatus === "failed") {
+    const failureSession = await mongoose.startSession();
+    try {
+      await failureSession.withTransaction(async () => {
+        await updatePaymentOrderStatus({
+          fee,
+          provider: "Razorpay",
+          orderId,
+          status: "failed",
+          paymentId,
+          failureReason: gatewayPayment.error_description || gatewayPayment.error_reason || "Payment failed at gateway",
+          session: failureSession,
+        });
+      });
+    } finally {
+      await failureSession.endSession();
+    }
+
+    return res.status(400).json({
+      success: false,
+      data: null,
+      message: "Payment failed at gateway",
+    });
+  }
+
+  if (normalizedStatus !== "captured") {
+    const pendingSession = await mongoose.startSession();
+    try {
+      await pendingSession.withTransaction(async () => {
+        await updatePaymentOrderStatus({
+          fee,
+          provider: "Razorpay",
+          orderId,
+          status: "pending",
+          paymentId,
+          failureReason: `Gateway status: ${normalizedStatus || "unknown"}`,
+          session: pendingSession,
+        });
+      });
+    } finally {
+      await pendingSession.endSession();
+    }
+
+    return res.status(202).json({
+      success: true,
+      data: {
+        orderId,
+        paymentId,
+        status: "pending",
+      },
+      message: "Payment is received and awaiting capture confirmation",
+    });
+  }
+
+  let paymentResult;
+  const captureSession = await mongoose.startSession();
+  try {
+    await captureSession.withTransaction(async () => {
+      paymentResult = await finalizeCapturedPayment({
+        fee,
+        provider: "Razorpay",
+        orderId,
+        paymentId,
+        signature,
+        amount,
+        currency,
+        session: captureSession,
+      });
+    });
+  } finally {
+    await captureSession.endSession();
+  }
+
+  const payment = paymentResult?.payment;
+  if (!payment) {
+    return res.status(500).json({
+      success: false,
+      data: null,
+      message: "Payment could not be finalized",
+    });
+  }
+
+  if (!payment.receiptEmailSent) {
+    await sendReceiptForPayment(fee, payment);
+    payment.receiptEmailSent = true;
+    payment.receiptEmailSentAt = new Date();
+    await fee.save();
+  }
+
+  return res.json({
+    success: true,
+    data: {
+      feeId: fee._id,
+      orderId,
+      paymentId,
+      receiptNo: payment.receiptNo,
+      status: "paid",
+      alreadyProcessed: Boolean(paymentResult?.alreadyProcessed),
+    },
+    message: paymentResult?.alreadyProcessed
+      ? "Payment already verified earlier"
+      : "Payment verified successfully and receipt generated",
+  });
+});
+
+export const updatePayNowOrderStatus = asyncHandler(async (req, res) => {
+  const provider = getPaymentProvider();
+  if (provider !== "razorpay") {
+    return res.status(400).json({
+      success: false,
+      data: null,
+      message: "Order status endpoint is only applicable for Razorpay checkout flow",
+    });
+  }
+
+  const { orderId, status, paymentId = "", reason = "" } = req.body;
+  if (!orderId || !status) {
+    return res.status(400).json({
+      success: false,
+      data: null,
+      message: "orderId and status are required",
+    });
+  }
+
+  if (!["pending", "failed"].includes(status)) {
+    return res.status(400).json({
+      success: false,
+      data: null,
+      message: "status must be either pending or failed",
+    });
+  }
+
+  const student = await getStudentByUserId(req.user.id);
+  if (!student) {
+    return res.status(404).json({ success: false, message: "Student profile not found", data: null });
+  }
+
+  const fee = await loadFeeForOrder({
+    provider: "Razorpay",
+    orderId,
+    studentId: student._id,
+  });
+  if (!fee) {
+    return res.status(404).json({
+      success: false,
+      data: null,
+      message: "No fee record found for this payment order",
+    });
+  }
+
+  let result;
+  const statusSession = await mongoose.startSession();
+  try {
+    await statusSession.withTransaction(async () => {
+      result = await updatePaymentOrderStatus({
+        fee,
+        provider: "Razorpay",
+        orderId,
+        status,
+        paymentId,
+        failureReason: reason,
+        session: statusSession,
+      });
+    });
+  } finally {
+    await statusSession.endSession();
+  }
+
+  return res.json({
+    success: true,
+    data: {
+      orderId,
+      status: result?.status || status,
+      updated: Boolean(result?.changed),
+    },
+    message: result?.changed ? `Order marked as ${status}` : "Order state unchanged",
   });
 });
 
